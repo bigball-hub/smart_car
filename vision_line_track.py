@@ -1,8 +1,6 @@
 import cv2
 import numpy as np
 import time
-import argparse
-import sys
 
 
 # ============================================================
@@ -10,7 +8,7 @@ import sys
 # ============================================================
 
 # 摄像头编号
-CAMERA_ID = 0
+CAMERA_ID = 1
 
 # ------------------------------------------------------------
 # 双目摄像头是否输出：
@@ -75,6 +73,13 @@ KD = 0.18
 # -100 ~ +100
 #
 MAX_STEER = 100
+
+
+def steer_to_angular_velocity(steer, max_angular_radps=0.4):
+    """将 -MAX_STEER..MAX_STEER 的视觉转向量换算为 STM32 角速度 w。"""
+    steer_ratio = float(np.clip(steer / MAX_STEER, -1.0, 1.0))
+    # 视觉约定正 steer 向右；STM32 约定正 w 向左，所以反转符号。
+    return -steer_ratio * abs(float(max_angular_radps))
 
 
 # ============================================================
@@ -962,15 +967,6 @@ def get_left_image(frame):
 # ============================================================
 
 def main():
-    parser = argparse.ArgumentParser(description="Nano line following (no vehicle communication)")
-    parser.add_argument("--camera-id", type=int, default=CAMERA_ID)
-    parser.add_argument("--no-display", action="store_true")
-    parser.add_argument("--seconds", type=float, default=0)
-    args = parser.parse_args()
-    if not np.isfinite(args.seconds) or args.seconds < 0:
-        parser.error("seconds must be finite and non-negative")
-    started = time.monotonic()
-
 
     print("====================================")
     print("Stereo Camera Line Following")
@@ -981,7 +977,7 @@ def main():
     # 摄像头
     # ========================================================
 
-    cap = cv2.VideoCapture(args.camera_id, cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_V4L2)
+    cap = cv2.VideoCapture(CAMERA_ID, cv2.CAP_DSHOW)
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
 
     cap.set(
@@ -997,7 +993,6 @@ def main():
 
     if not cap.isOpened():
 
-        cap.release()
         print("摄像头打开失败")
 
         return
@@ -1032,8 +1027,6 @@ def main():
     try:
 
         while True:
-            if args.seconds and time.monotonic() - started >= args.seconds:
-                break
 
             # =================================================
             # 读取摄像头
@@ -1046,7 +1039,7 @@ def main():
 
                 print("Frame read failed")
 
-                break
+                continue
 
 
             # =================================================
@@ -1251,13 +1244,28 @@ def main():
             )
 
 
-            key = -1
-            if not args.no_display:
-                cv2.imshow("Line Following", debug)
-                cv2.imshow("Binary", binary)
-                key = cv2.waitKey(1) & 0xFF
-            else:
-                print(status, flush=True)
+            cv2.imshow(
+                "Line Following",
+                debug
+            )
+
+
+            cv2.imshow(
+                "Binary",
+                binary
+            )
+
+
+            # =================================================
+            # 键盘
+            # =================================================
+
+            key = (
+                cv2.waitKey(1)
+                &
+                0xFF
+            )
+
 
             # q / ESC 退出
             if (
@@ -1281,8 +1289,7 @@ def main():
 
         cap.release()
 
-        if not args.no_display:
-            cv2.destroyAllWindows()
+        cv2.destroyAllWindows()
 
 
 # ============================================================

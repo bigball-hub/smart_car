@@ -1,24 +1,4 @@
-# Python environments and caches
-.venv*/
-venv/
-__pycache__/
+﻿__pycache__/
 *.py[cod]
-
-# Datasets, captured frames, and generated results
-/training/
-/testing/
-/outputs/
-stereo_diagnostics/
-stereo_calib/
-
-# Model weights and deployment archives (distribute separately)
-weights/
-*.pth
-*.pt
-*.tar
-*.zip
-
-# Local credentials
-.env
-.env.*
-!.env.example
+.venv/
+venv/

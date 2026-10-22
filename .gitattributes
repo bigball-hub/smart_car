@@ -1,3 +1,0 @@
-# Preserve source bytes and deployment manifest hashes across platforms.
-* -text
-*.sh text eol=lf
