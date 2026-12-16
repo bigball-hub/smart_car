@@ -1,4 +1,5 @@
 import cv2
+import math
 import numpy as np
 import time
 
@@ -42,7 +43,18 @@ ROI_TOP_RATIO = 0.55
 #
 # 太小的黑色区域认为是噪声
 # ------------------------------------------------------------
-MIN_AREA_RATIO = 0.003
+MIN_AREA_RATIO = 0.0003
+
+
+# ------------------------------------------------------------
+# 最大轨迹面积比例
+#
+# 黑线面积占 ROI 比例超过该值时，视为视觉数据无效。
+# 用于过滤大片黑色区域（阴影、桌面、出界、镜头被遮挡等）。
+# 例如 0.5 表示黑色前景超过 ROI 一半即判为无效。
+# 设为 >= 1.0 可关闭该过滤。
+# ------------------------------------------------------------
+MAX_AREA_RATIO = 0.2
 
 
 # ------------------------------------------------------------
@@ -65,7 +77,7 @@ CENTER_OFFSET_PX = 0
 # 第一轮建议从比较小的参数开始
 KP = 0.70
 KI = 0.00
-KD = 0.18
+KD = 0.30
 
 # 最大转向输出
 # 最后控制量范围：
@@ -75,13 +87,50 @@ KD = 0.18
 MAX_STEER = 100
 
 
-def steer_to_angular_velocity(steer, max_angular_radps=0.4):
-    """将 -MAX_STEER..MAX_STEER 的视觉转向量换算为 STM32 角速度 w。"""
+def steer_to_angular_velocity(steer, max_angle_deg=60, linear_speed_mps=0.05):
+    """把视觉归一化转向量 steer 换算为 STM32 使用的角速度 w（rad/s）。
+
+    参数：
+        steer            : 视觉转向量，范围约 -MAX_STEER ~ +MAX_STEER（正=向右）。
+        max_angle_deg    : 最大前轮转角（度），steer 满量程时对应该角度。
+        linear_speed_mps : 当前前进线速度（m/s），由控制器传入实际速度。
+
+    换算思路：
+        1) 把 steer 归一化到 [-1, 1]；
+        2) 乘最大转角得到前轮转角（注意取负号以匹配 STM32 的 yaw 约定）；
+        3) 用小车轴距/轮距把前轮转角换算成转弯半径；
+        4) w = v / R。
+
+    异常：
+        steer 满量程使转角正好达到 60° 时抛 ValueError（边界保护）；
+        转弯半径过小（接近运动学奇异点）时也抛 ValueError。
+    """
+    # 小车几何参数：轴距（前后轮距）与轮距（左右轮距），单位 m
+    wheel_base_m = 0.144
+    track_width_m = 0.162
+
+    # 把 steer 归一化到 [-1, 1]，防止超范围输入
     steer_ratio = float(np.clip(steer / MAX_STEER, -1.0, 1.0))
-    # 视觉约定正 steer 向右；STM32 约定正 w 向左，所以反转符号。
-    return -steer_ratio * abs(float(max_angular_radps))
+    # 视觉 steer 为正表示向右，取负号后与 STM32 的 yaw 约定对齐
+    angle_deg = -steer_ratio * abs(float(max_angle_deg))
+    # 边界保护：转角必须严格小于 60°，否则视为非法转向
+    if abs(angle_deg) >= 60:
+        raise ValueError("steering angle must be between -60 and +60 degrees")
 
+    # 角度转弧度
+    angle_rad = math.radians(angle_deg)
+    # 转角接近 0（直行）时角速度为 0，直接返回避免除零
+    if abs(angle_rad) < 1e-9:
+        return 0.0
 
+    # 由前轮转角推算转弯半径：R = 轴距 / tan(转角) - 轮距/2
+    # 与 function_test/stm32_servo_angle_test.py 使用同一公式，保持一致性
+    radius_m = wheel_base_m / math.tan(angle_rad) - track_width_m / 2.0
+    # 半径过小接近运动学奇异点（几乎原地转），无法换算，抛异常
+    if abs(radius_m) < 1e-4:
+        raise ValueError("steering angle is too close to the kinematic singularity")
+    # 角速度 w = 线速度 / 半径
+    return float(linear_speed_mps) / radius_m
 # ============================================================
 # 3. 速度配置
 # ============================================================
@@ -117,6 +166,11 @@ STEER_SIGN = 1
 # ============================================================
 
 class PIDController:
+    """离散 PID 控制器，把轨迹误差转换成视觉转向量 steer。
+
+    输出单位与输入同为归一化量：内部先算无量纲 PID，再乘以 output_limit
+    (即 MAX_STEER) 放大到 [-MAX_STEER, MAX_STEER]。
+    """
 
     def __init__(
         self,
@@ -125,24 +179,28 @@ class PIDController:
         kd,
         output_limit=100
     ):
-
+        # 比例、积分、微分系数
         self.kp = kp
         self.ki = ki
         self.kd = kd
 
+        # 输出限幅（同时也是把无量纲 PID 放大到 steer 的系数）
         self.output_limit = output_limit
 
+        # 积分累计值
         self.integral = 0.0
+        # 上一次的误差（用于计算微分）
         self.last_error = 0.0
 
-        # 导数低通滤波
+        # 微分项低通滤波后的历史值
         self.last_derivative = 0.0
 
+        # 是否为首帧（首帧微分强制为 0，避免启动瞬间冲击）
         self.first = True
 
 
     def reset(self):
-
+        """清空控制器历史状态，切换到其他传感器或丢线恢复时调用。"""
         self.integral = 0.0
         self.last_error = 0.0
         self.last_derivative = 0.0
@@ -150,64 +208,62 @@ class PIDController:
 
 
     def update(self, error, dt):
+        """输入当前误差 error 和时间间隔 dt，返回限幅后的转向量 steer。"""
 
+        # 防止 dt 为 0 或负导致除零 / 异常
         if dt <= 0:
             dt = 1e-3
 
 
         # ----------------------------------------------------
-        # P现在
+        # P项（当前误差）
         # ----------------------------------------------------
 
         p = error
 
 
         # ----------------------------------------------------
-        # I过去
+        # I项（误差随时间的累积）
         # ----------------------------------------------------
 
         self.integral += error * dt
 
-        # 防止积分无限增大
+        # 积分限幅，防止积分饱和（windup）
         self.integral = np.clip(
             self.integral,
-            -1.0,
-            1.0
+            -5.0,
+            5.0
         )
 
 
         # ----------------------------------------------------
-        # D将来
+        # D项（误差变化率，预判趋势）
         # ----------------------------------------------------
 
         if self.first:
-
+            # 首帧没有上一误差，微分设为 0
             derivative = 0.0
             self.first = False
 
         else:
-
+            # 误差变化率 = (本次误差 - 上次误差) / 时间
             derivative = (
                 error - self.last_error
             ) / dt
 
 
-        # 简单低通滤波，避免 D 项太抖
-        alpha = 0.7
+        # 对微分项做一阶低通滤波，抑制噪声导致的抖动
+        alpha = 0.3
 
-        derivative = (
-            alpha * self.last_derivative
-            +
-            (1 - alpha) * derivative
-        )
+        derivative = (alpha * self.last_derivative+(1 - alpha) * derivative)
 
-
+        # 保存滤波后的微分与本次误差，供下次使用
         self.last_derivative = derivative
         self.last_error = error
 
 
         # ----------------------------------------------------
-        # PID
+        # 归一化 PID 输出
         # ----------------------------------------------------
 
         output = (
@@ -219,9 +275,11 @@ class PIDController:
         )
 
 
+        # 放大到 steer 量程
         output *= self.output_limit
 
 
+        # 输出限幅到 [-output_limit, output_limit]
         output = np.clip(
             output,
             -self.output_limit,
@@ -237,32 +295,20 @@ class PIDController:
 # ============================================================
 
 def detect_line(frame):
+    """对单目（左目）图像做一次黑线检测，返回误差、调试图与二值图。
 
-    """
     输入：
+        frame : BGR 彩色图像（左目或右目画面）。
 
-        左目 BGR 图像
+    输出（三元组）：
+        result : 检测成功时返回字典，含 error / lateral_error / heading_error /
+                 confidence / target_x / area；失败时返回 None。
+        debug  : 在原图上叠加 ROI 线、扫描点、目标点等信息的调试图。
+        binary : ROI 的二值化结果（黑线为白前景）。
 
-    输出：
-
-        result = {
-            "error": ...,
-            "lateral_error": ...,
-            "heading_error": ...,
-            "confidence": ...,
-            "target_x": ...
-        }
-
-        debug_img
-        binary
-
-    error 已经归一化到大约 [-1, 1]
-
-    error > 0:
-        轨迹偏右
-
-    error < 0:
-        轨迹偏左
+    error 归一化到约 [-1.2, 1.2]：
+        error > 0 表示轨迹中心偏图像右侧（需要向右修正），
+        error < 0 表示偏左。
     """
 
     h, w = frame.shape[:2]#(H,W,Channel)只取前两个(H,W)
@@ -270,6 +316,8 @@ def detect_line(frame):
 
     # ========================================================
     # 1. 取 ROI
+    #
+    # 只截取图像下方区域，减少远处干扰和计算量
     # ========================================================
 
     roi_y0 = int(
@@ -281,6 +329,7 @@ def detect_line(frame):
         :
     ].copy()#取了图片下半部分作为ROI，删去的上半部分比例为ROI_TOP_RATIO
 
+    # ROI 的高度和宽度
     rh, rw = roi.shape[:2]#(H,W,Channel)只取前两个(H,W)
 
 
@@ -414,6 +463,22 @@ def detect_line(frame):
         return None, debug, binary#如果检测到的线的面积低于roi区域的阈值比例
 
 
+    # 面积过大：视为视觉数据无效（阴影 / 大片黑色 / 镜头遮挡等）
+    if area > roi_area * MAX_AREA_RATIO:
+
+        # 在调试图上标注，便于现场调试观察
+        cv2.putText(
+            debug,
+            f"AREA TOO LARGE ({area / roi_area:.2f})",
+            (20, 40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 0, 255),
+            2
+        )
+        return None, debug, binary
+
+
     # ========================================================
     # 8. 只保留轨迹轮廓
     # ========================================================
@@ -435,11 +500,12 @@ def detect_line(frame):
     # ========================================================
     # 9. 三条扫描线
     #
-    # far  : 较远
-    # mid  : 中间
-    # near : 最近
+    # far  : 较远（ROI 高度 25% 处）
+    # mid  : 中间（55% 处）
+    # near : 最近（82% 处）
     #
-    # 使用多个位置比单一质心稳定很多
+    # 在不同高度各取一条水平带，得到轨迹的多个横坐标，
+    # 比只用单一质心更稳定，也能估计弯道方向。
     # ========================================================
 
     scan_positions = {
@@ -451,9 +517,10 @@ def detect_line(frame):
         "near": 0.82
     }#几条不同位置线的比例
 
-
+    # 保存每条扫描带的有效中心点 {名称: (x, y)}
     centers = {}
 
+    # 扫描带的半高度（像素），至少 4 像素，避免太薄的带取不到点
     band_half_height = max(
         4,
         int(rh * 0.025)
@@ -462,10 +529,12 @@ def detect_line(frame):
 
     for name, ratio in scan_positions.items():
 
+        # 该扫描带的中心 y 坐标（ROI 坐标）
         y = int(
             rh * ratio
         )
 
+        # 带状区域的上下边界（裁剪到 ROI 内）
         y1 = max(
             0,
             y - band_half_height
@@ -483,25 +552,28 @@ def detect_line(frame):
         ]#band即为这个带状区域
 
 
+        # 找出带内所有白色（黑线）像素坐标
         ys, xs = np.where(
             band > 0
         )#寻找所有白色目标点的坐标
 
 
+        # 白点足够多才认为这条带有可靠黑线
         if len(xs) > 20:
 
-            # 中位数比平均值更抗异常点
+            # 取 x 坐标中位数作为该带的轨迹横坐标，比均值更抗噪声
             cx = int(
                 np.median(xs)
             )
 
+            # 记录该带的中心点（x 用中位数，y 用带中心）
             centers[name] = (
                 cx,
                 y
             )#定义了画面中点
 
 
-    # 至少需要两个有效扫描点
+    # 至少需要两个有效扫描点才能估计轨迹，否则认为没检测到
     if len(centers) < 2:
 
         return None, debug, binary
@@ -515,9 +587,9 @@ def detect_line(frame):
 
     weights = {
 
-        "far": 0.20,
+        "far": 0.50,
 
-        "mid": 0.30,
+        "mid": 0.70,
 
         "near": 0.50
     }#可调节超参数
@@ -550,7 +622,7 @@ def detect_line(frame):
     # ========================================================
 
     car_center_x = (
-        rw / 2
+        rw*0.5
         +
         CENTER_OFFSET_PX
     )
@@ -883,20 +955,19 @@ def detect_line(frame):
 # ============================================================
 
 def calculate_speed(error, confidence):
+    """根据误差大小和置信度给出速度建议（模块内部整数速度量，非 m/s）。
 
+    - 直线（误差小）时更快，转弯（误差大）时更慢；
+    - 置信度低时进一步降速，避免在不可靠检测下高速行驶。
     """
-    直线 -> 快
-    转弯 -> 慢
-    """
-
-
+    # 误差绝对值，限制到 1 以内
     abs_error = min(
         abs(error),
         1.0
     )
 
 
-    # 最大减速比例
+    # 最大减速比例（误差为 1 时最多降速 55%）
     reduction = (
         0.55
         *
@@ -904,6 +975,7 @@ def calculate_speed(error, confidence):
     )
 
 
+    # 基础速度按误差衰减
     speed = (
         BASE_SPEED
         *
@@ -911,12 +983,13 @@ def calculate_speed(error, confidence):
     )
 
 
-    # 置信度较低时主动降速
+    # 置信度较低时主动降速到 70%
     if confidence < 0.5:
 
         speed *= 0.7
 
 
+    # 限制到 [MIN_SPEED, MAX_SPEED]
     speed = np.clip(
 
         speed,
@@ -931,11 +1004,116 @@ def calculate_speed(error, confidence):
 
 
 # ============================================================
+# 丢线转圈搜索配置（丢线前若干控制帧投票决定方向）
+# ============================================================
+#
+# 当左右双目都丢线时，采用"转圈搜索"策略：
+#   保持上一次前进线速度，并以最大转向角转圈，直到重新检测到轨迹；
+#   不会因为丢线而停车。转圈方向由"丢线前若干控制帧投票"决定。
+#
+# INERTIA_ENABLE            : 是否启用丢线搜索（True 时丢线不停车，转圈找线）
+# INERTIA_SEARCH_SPEED_MPS  : 丢线搜索时若从未记录到线速度，使用的最小搜索速度（m/s）
+# INERTIA_DIR_VOTE_FRAMES   : 参与加权投票的最近控制帧数量
+# INERTIA_MIN_STEER         : |steer| 小于该值的帧视为"弃权票"（方向不明确）
+# INERTIA_SEARCH_DIR        : 加权求和为 0（平票/全弃权）时的默认方向（+1 右 / -1 左）
+#
+# 投票规则：越近的帧权重越大（窗口内第 i 帧权重 = i+1），
+#   每帧贡献 符号(+1/-1) * 权重，累加后 >0 向右、<0 向左、==0 用默认方向。
+#
+INERTIA_ENABLE = True
+INERTIA_SEARCH_SPEED_MPS = 0.05
+INERTIA_DIR_VOTE_FRAMES = 5
+INERTIA_MIN_STEER = 5
+INERTIA_SEARCH_DIR = 1
+
+
+class InertiaGate(object):
+    """记录最近若干控制帧的转向方向并投票，用于丢线后转圈搜索。
+
+    丢线时保持前进线速度 + 以接近最大的转向角转圈，
+    转圈方向由丢线前 INERTIA_DIR_VOTE_FRAMES 帧的转向符号投票决定；
+    不会因为丢线而停车。
+    """
+
+    def __init__(self):
+        # 最近一次前进线速度，单位 m/s
+        self.linear_speed = 0.0
+        # 连续丢线帧计数（仅用于观测，不再用于停车）
+        self.lost_frames = 0
+        # 最近若干帧的转向投票队列，元素为 +1 / -1 / 0(弃权)
+        self.votes = []
+
+    def update(self, steer, linear_speed=0.0):
+        """检测到线时调用：记录前进速度，并把本帧转向符号加入投票队列。"""
+        self.lost_frames = 0
+        self.linear_speed = float(linear_speed)
+        steer = float(steer)
+        if steer >= INERTIA_MIN_STEER:
+            vote = 1
+        elif steer <= -INERTIA_MIN_STEER:
+            vote = -1
+        else:
+            vote = 0  # 方向不明确，弃权
+        self.votes.append(vote)
+        if len(self.votes) > INERTIA_DIR_VOTE_FRAMES:
+            self.votes.pop(0)
+
+    def tick_lost(self):
+        """丢线时调用：累计丢线帧数。启用搜索时始终返回 True（不停车）。"""
+        self.lost_frames += 1
+        return bool(INERTIA_ENABLE)
+
+    def vote_direction(self):
+        """按最近多帧的转向符号投票，返回搜索方向（+1 右 / -1 左）。"""
+        total = 0.0  # 保存所有历史方向票数的加权总和
+        for i, vote in enumerate(self.votes):  # 按从旧到新的顺序遍历投票记录
+            weight = (i + 1) ** 2  # 第 i 帧权重为平方值，越新的帧权重越大
+            total += vote * weight  # 将方向符号乘以权重后累加
+
+        if total > 0:  # 加权结果为正，最近总体趋势向右
+            return 1  # 返回向右搜索
+        if total < 0:  # 加权结果为负，最近总体趋势向左
+            return -1  # 返回向左搜索
+        return INERTIA_SEARCH_DIR  # 票数相抵或无有效票时使用配置的默认方向
+
+    def inertia_steer(self):
+        """丢线搜索转向量：按投票方向输出接近最大的转向角。
+
+        使用 0.98*MAX_STEER 而非满量程，避免 steer_to_angular_velocity() 中
+        angle_deg 正好落在 60° 硬边界（>=60 会抛 ValueError 导致停车）。
+        """
+        return float(self.vote_direction()) * MAX_STEER * 0.98
+
+    def inertia_speed(self):
+        """丢线搜索前进线速度：沿用上一次前进线速度；若从未记录到，用最小搜索速度。"""
+        if self.linear_speed and self.linear_speed > 0.0:
+            return self.linear_speed
+        return INERTIA_SEARCH_SPEED_MPS
+
+    def reset(self):
+        self.linear_speed = 0.0
+        self.lost_frames = 0
+        self.votes = []
+
+
+# ============================================================
+# 双目备用：右目检测误差符号修正
+# ============================================================
+# 如果你的相机把右目做了水平镜像输出，偏差方向会反，
+# 此时把 RIGHT_ERROR_SIGN 设为 -1 即可。
+RIGHT_ERROR_SIGN = 1
+
+
+# ============================================================
 # 获取左目
 # ============================================================
 
 def get_left_image(frame):
+    """从整帧图像中取出左目画面。
 
+    - 单目模式（STEREO_SIDE_BY_SIDE=False）：整帧就是左目，直接返回。
+    - 左右拼接双目：取左半边作为左目。
+    """
     if not STEREO_SIDE_BY_SIDE:
 
         return frame
@@ -943,7 +1121,7 @@ def get_left_image(frame):
 
     h, w = frame.shape[:2]
 
-
+    # 拼接图宽度的一半
     half = (
         w // 2
     )
@@ -963,10 +1141,137 @@ def get_left_image(frame):
 
 
 # ============================================================
+# 获取右目
+# ============================================================
+
+def get_right_image(frame):
+    """从整帧图像中取出右目画面。
+
+    - 单目模式：没有右目，返回 None。
+    - 左右拼接双目：取右半边作为右目。
+    """
+    # 单目相机没有右目，返回 None 表示不可用
+    if not STEREO_SIDE_BY_SIDE:
+
+        return None
+
+
+    h, w = frame.shape[:2]
+
+    # 拼接图宽度的一半
+    half = (
+        w // 2
+    )
+
+
+    # 右半边 = 右摄像头
+    right = frame[
+        :,
+        half:
+    ]
+
+
+    return right
+
+
+# ============================================================
+# 左目优先、右目兜底的轨迹检测
+# ============================================================
+
+def detect_best_line(frame, gate=None):
+    """左目优先、右目兜底的轨迹检测。
+
+    检测流程：
+        1) 先用左目检测；左目成功则直接返回。
+        2) 左目丢线时改用右目检测；右目成功则按 RIGHT_ERROR_SIGN 修正误差方向后返回。
+        3) 双目都失败则返回 eye=None，由调用方处理丢线搜索。
+
+    参数：
+        frame : 整帧图像（拼接双目或单目）。
+        gate  : 可选 InertiaGate；当前实现不在此函数内使用，保留兼容参数。
+
+    返回：
+        result, debug, binary, eye, diag
+          - result : 检测结果字典（同 detect_line），失败为 None。
+          - debug  : 调试图。
+          - binary : 二值图。
+          - eye    : "left" / "right" / None。
+          - diag   : 诊断信息（两目分别是否成功、最终用了哪目、是否发生切换）。
+    """
+
+    # 诊断信息：记录两目检测结果、最终使用哪目、是否从左目切换到右目
+    diag = {
+        "left": None,
+        "right": None,
+        "used": None,
+        "switch": False,
+    }
+
+
+    # ---------------------------------------------
+    # 1. 左目优先
+    # ---------------------------------------------
+
+    left = get_left_image(frame)
+
+    result, debug, binary = detect_line(left)
+
+    # 左目检测成功，直接采用
+    if result is not None:
+
+        diag["left"] = True
+        diag["used"] = "left"
+        return result, debug, binary, "left", diag
+
+
+    # 左目失败，记录并继续尝试右目
+    diag["left"] = False
+
+
+    # ---------------------------------------------
+    # 2. 左目丢线，尝试右目
+    # ---------------------------------------------
+
+    right = get_right_image(frame)
+
+    if right is None:
+
+        # 单目相机，没有右目可兜底；双目全丢由调用方处理丢线搜索
+        return None, debug, binary, None, diag
+
+
+    r_result, r_debug, r_binary = detect_line(right)
+
+    if r_result is not None:
+
+        # 右目视角误差方向修正（右目若被镜像需把 RIGHT_ERROR_SIGN 设为 -1）
+        if RIGHT_ERROR_SIGN != 1:
+
+            r_result["error"] *= RIGHT_ERROR_SIGN
+            r_result["lateral_error"] *= RIGHT_ERROR_SIGN
+            r_result["heading_error"] *= RIGHT_ERROR_SIGN
+
+        diag["right"] = True
+        diag["used"] = "right"
+        diag["switch"] = True
+        return r_result, r_debug, r_binary, "right", diag
+
+
+    # 双目都丢线
+    diag["right"] = False
+    return None, debug, binary, None, diag
+
+
+# ============================================================
 # 主程序
 # ============================================================
 
 def main():
+    """独立运行时的主循环：仅用于可视化调试，不发送电机控制命令。
+
+    显示调试图与二值图，并按帧计算/显示 status 和 FPS。
+    真正的电机控制见 pure_vision_controller.py / controller.py。
+    """
 
     print("====================================")
     print("Stereo Camera Line Following")
@@ -974,7 +1279,7 @@ def main():
 
 
     # ========================================================
-    # 摄像头
+    # 摄像头：用 DirectShow 打开，设置 MJPG 编码与分辨率
     # ========================================================
 
     cap = cv2.VideoCapture(CAMERA_ID, cv2.CAP_DSHOW)
@@ -999,7 +1304,7 @@ def main():
 
 
     # ========================================================
-    # PID
+    # PID 控制器与丢线搜索状态
     # ========================================================
 
     pid = PIDController(
@@ -1013,10 +1318,15 @@ def main():
         MAX_STEER
     )
 
+    # 双目全丢线时的丢线搜索状态（投票决定方向）
+    gate = InertiaGate()
 
+
+    # 上一帧时间，用于计算 PID 的 dt
     last_time = time.monotonic()
 
 
+    # FPS 统计相关变量
     fps_time = last_time
 
     fps_count = 0
@@ -1060,19 +1370,20 @@ def main():
             #     map2_left,
             #     cv2.INTER_LINEAR
             # )
+            # （右目同理，用 map1_right / map2_right）
 
 
             # =================================================
-            # 轨迹检测
+            # 轨迹检测（左目优先，左目丢线自动切右目）
             # =================================================
 
-            result, debug, binary = detect_line(
-                left
+            result, debug, binary, eye, diag = detect_best_line(
+                frame
             )
 
 
             # =================================================
-            # 时间间隔
+            # 时间间隔（用于 PID 的 dt）
             # =================================================
 
             now = time.monotonic()
@@ -1098,7 +1409,7 @@ def main():
 
 
                 # ---------------------------------------------
-                # PID
+                # PID：误差 -> 视觉转向量，并限制在 ±MAX_STEER
                 # ---------------------------------------------
 
                 steer = pid.update(
@@ -1107,6 +1418,7 @@ def main():
                 )
 
 
+                # 应用转向方向符号（实车方向相反时把 STEER_SIGN 设为 -1）
                 steer *= STEER_SIGN
 
 
@@ -1120,7 +1432,7 @@ def main():
 
 
                 # ---------------------------------------------
-                # 自适应速度
+                # 自适应速度（按误差和置信度调整）
                 # ---------------------------------------------
 
                 speed = calculate_speed(
@@ -1129,43 +1441,39 @@ def main():
                 )
 
 
+                # 当前使用的目：左=绿，右=黄
+                eye_label = "L" if eye == "left" else "R"
+
+
+                # 检测成功：记录本帧转向符号和前进速度，供丢线后投票搜索使用
+                gate.update(steer, speed)
+
+
                 status = (
-                    f"TRACK  "
+                    f"TRACK[{eye_label}]  "
                     f"speed={speed}  "
                     f"steer={steer:+d}"
                 )
 
 
+                # 从右目兜底时用黄色，提示已切换到右目
                 status_color = (
-                    0,
-                    255,
-                    0
+                    (0, 255, 0) if eye == "left" else (0, 255, 255)
                 )
 
 
             # =================================================
-            # 丢线
+            # 丢线（双目都没有轨迹）：转圈搜索，不停车
             # =================================================
 
             else:
 
-                # 丢线时将计算出的速度、转向归零；当前程序不向车辆发送指令。
-                speed = 0
-
-                steer = 0
-
-
-                pid.reset()
-
-
-                status = "LINE LOST - speed=0 steer=0"
-
-
-                status_color = (
-                    0,
-                    0,
-                    255
-                )
+                # 丢线搜索：保持上次前进速度 + 按丢线前若干帧投票决定的方向转圈找线
+                gate.tick_lost()
+                speed = int(gate.inertia_speed())  # 沿用上次前进速度
+                steer = int(gate.inertia_steer())  # 投票方向对应的接近最大转向角
+                status = f"SEARCH[{'+' if steer > 0 else '-'}]  speed={speed}  steer={steer:+d}"
+                status_color = (0, 165, 255)
 
 
             # =================================================

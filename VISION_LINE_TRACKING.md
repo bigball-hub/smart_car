@@ -5,7 +5,49 @@
 ## 1. 输入图像与 ROI
 
 - 摄像头编号由 `CAMERA_ID` 配置，当前为 `1`。
-- 当前默认摄像头输出左右拼接图：`STEREO_SIDE_BY_SIDE = True`。`get_left_image(frame)` 取图像左半边作为左目输入；若摄像头本身只输出左目图，应将该选项设为 `False`。
+- 当前默认摄像头输出左右拼接图：`STEREO_SIDE_BY_SIDE = True`。`get_left_image(frame)` 取图像左半边作为左目输入，`get_right_image(frame)` 取图像右半边作为右目输入；若摄像头本身只输出单目图，应将该选项设为 `False`（此时右目不可用）。
+- `detect_best_line(frame)` 实现**左目优先、右目兜底**：先用左目检测，左目丢线（`result is None`）时自动改用右目检测。返回 `result, debug, binary, eye, diag`，其中 `eye` 为 `"left"`、`"right"` 或 `None`，`diag` 记录两目各自的检测结果。右目结果通过 `RIGHT_ERROR_SIGN`（默认 `1`）修正误差方向。
+
+## 1.1 丢线搜索（仅视觉，加权投票决定方向，丢线不停车）
+
+当左右双目**都丢线**时，`InertiaGate` 让小车**不因丢线而停车**，而是采用"转圈搜索"：
+保持上一次前进线速度，以接近最大转向角转圈，直到重新检测到轨迹为止。
+**转圈方向由丢线前若干控制帧的转向符号做加权求和决定**（越近的帧权重越大；加权和为 0 时用默认方向）。
+
+配置（`vision_line_track.py` 顶部）：
+
+| 参数 | 默认 | 含义 |
+|---|---|---|
+| `INERTIA_ENABLE` | `True` | 是否启用丢线搜索；为 `True` 时丢线不停车，转圈找线 |
+| `INERTIA_DIR_VOTE_FRAMES` | `5` | 参与加权投票的最近控制帧数量 |
+| `INERTIA_MIN_STEER` | `5` | `\|steer\|` 小于该值的帧视为弃权票 |
+| `INERTIA_SEARCH_DIR` | `1` | 加权求和为 0（平票/全弃权）时的默认方向（`+1` 右 / `-1` 左） |
+| `INERTIA_SEARCH_SPEED_MPS` | `0.05` | 从未记录到线速度时使用的最小搜索速度（m/s） |
+
+用法：
+
+```python
+gate = InertiaGate()                       # 控制器初始化一次
+# 检测到线时（PID 已算出 steer）：
+gate.update(steer, linear_x_mps)           # 记录前进速度，并把本帧转向符号入投票队列
+# 双目全丢线时：
+gate.tick_lost()                           # 仅累计帧数
+steer = gate.inertia_steer()               # 投票方向对应的接近最大转向角 ±0.98*MAX_STEER
+linear_x_mps = gate.inertia_speed()        # 沿用上次前进速度（无记录时用搜索速度）
+```
+
+方向加权投票规则：
+- 每帧 `steer >= INERTIA_MIN_STEER` 记 `+1`（右），`steer <= -INERTIA_MIN_STEER` 记 `-1`（左），否则记 `0`（弃权）。
+- 只保留最近 `INERTIA_DIR_VOTE_FRAMES` 帧；窗口内第 `i` 帧（越靠后越新）权重为 `i+1`，**越近权重越大**。
+- 加权和 `Σ(符号 × 权重)`：`>0` → 向右，`<0` → 向左，`==0`（平票/全弃权）→ `INERTIA_SEARCH_DIR`。
+- 举例（5 帧）：`[右,右,右,左,左]` 权重 1~5 → `1+2+3-4-5=-3 <0`，判为向左（最近两帧为左）。
+- `inertia_steer()` 输出 `±0.98*MAX_STEER`，略低于满量程，避免换算时 `angle_deg` 正好落在 60° 硬边界（`>=60` 会抛 `ValueError` 导致停车）。
+
+说明：
+
+- 丢线搜索只在**视觉双目全丢**时触发；混合控制器 `controller.py` 中仅当红外无效、且视觉双目全丢时才启用视觉搜索，红外接管时会 `vision_gate.reset()`。
+- **丢线不再因丢线停车**：仅当把 `INERTIA_ENABLE` 设为 `False` 时，丢线才会回到"停车"逻辑。
+- `inertia_steer()` 仍是视觉归一化转向量，需经 `steer_to_angular_velocity()` 换算为 `w` 后再发送。
 - 图像宽高由 `CAMERA_WIDTH`、`CAMERA_HEIGHT` 配置，当前为 `1280 x 480`。
 - `detect_line(frame)` 只处理图像下方 ROI，起点比例为 `ROI_TOP_RATIO = 0.55`，也就是从图像高度 55% 处看到底部。
 
@@ -18,7 +60,7 @@
 3. 使用 Otsu 自动阈值和反向二值化，让较暗的轨迹成为白色前景。
 4. 使用 `5 x 5` 矩形核做一次开运算去除小噪点，再做两次闭运算填补轨迹小孔。
 5. 提取外部轮廓，只保留面积最大的轮廓。
-6. 若最大轮廓小于 ROI 面积的 `MIN_AREA_RATIO = 0.003`，认为没有可靠轨迹并返回 `None`。
+6. 若最大轮廓小于 ROI 面积的 `MIN_AREA_RATIO = 0.003`，认为没有可靠轨迹并返回 `None`；若最大轮廓大于 ROI 面积的 `MAX_AREA_RATIO = 0.5`，视为视觉数据无效（大片黑色、阴影或镜头遮挡），同样返回 `None`。
 7. 在选中的轮廓上取 `far`、`mid`、`near` 三条扫描带，位置分别为 ROI 高度的 `0.25`、`0.55`、`0.82`。扫描带中白色轨迹点超过 20 个时，以这些点 x 坐标的中位数作为该带的轨迹中心。
 8. 至少有两个有效扫描中心才继续计算，否则认为未检测到轨迹。
 
@@ -129,4 +171,6 @@ confidence = 0.5 * area_confidence + 0.5 * point_confidence
 
 ## 8. 与混合控制器的关系
 
-当前 `controller.py` 调用 `get_left_image()` 和 `detect_line()` 获取视觉结果。红外有有效黑线读数时优先使用红外 PID；红外本轮无有效结果时才使用视觉误差和视觉 PID。控制器将视觉 `steer` 转换为 `w`，并通过 `sender.py` 发送。当前混合控制器的前进速度仍由 `FORWARD_SPEED_MPS` 固定设置，不采用 `calculate_speed()` 的整数结果。
+当前 `controller.py` 与 `pure_vision_controller.py` 均调用 `detect_best_line()` 获取视觉结果：先取左目检测，左目丢线时自动切换到右目。红外有有效黑线读数时优先使用红外 PID；红外本轮无有效结果时才使用视觉误差和视觉 PID。控制器将视觉 `steer` 转换为 `w`，并通过 `sender.py` 发送。当前混合控制器的前进速度仍由 `FORWARD_SPEED_MPS` 固定设置，不采用 `calculate_speed()` 的整数结果。
+
+> 说明：右目是左目的镜像视角依据相机输出方式而定。若右目画面被水平镜像，偏差方向会相反，此时应将 `vision_line_track.py` 中的 `RIGHT_ERROR_SIGN` 设为 `-1`。首次启用右目兜底时，请架空驱动轮观察单目切换时的转向方向是否正确。
