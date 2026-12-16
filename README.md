@@ -4,9 +4,9 @@
 
 ## 实车循线演示
 
-[![小车沿黑线过弯，点击查看跟拍视频](images/car-preview.jpg)](images/car-84s.mp4)
+[![小车沿黑线过弯，点击查看跟拍视频](images/car-preview.jpg)](images/car-45s.mp4)
 
-[▶ 查看纯视觉循线跟拍视频（1 分 24 秒）](images/car-84s.mp4)
+[▶ 查看纯视觉循线跟拍视频（45 秒）](images/car-45s.mp4)
 
 ## 纯视觉循线
 
